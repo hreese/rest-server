@@ -1,0 +1,52 @@
+[Unit]
+Description=Rest Server (S3 storage)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# You may prefer to use a different user or group on your system.
+User=www-data
+Group=www-data
+
+# Credentials for the S3 bucket, see rest-server-s3.env. Keep this file
+# readable by root only; systemd reads it before dropping privileges.
+EnvironmentFile=/etc/rest-server/s3.env
+
+# With S3 storage, --path holds no repository data. It is only the default
+# location of .htpasswd and the TLS keys, so it can stay read-only.
+ExecStart=/usr/local/bin/rest-server --listen :8000 --path /etc/rest-server --s3-endpoint https://s3.example.com --s3-bucket backups --s3-prefix rest-server
+Restart=always
+RestartSec=5
+
+# The following options are available (in systemd v247) to restrict the
+# actions of the rest-server, see rest-server.service for details. Unlike
+# there, rest-server needs network access to reach the S3 endpoint, and it
+# does not need to write to any local directory.
+CapabilityBoundingSet=
+LockPersonality=true
+MemoryDenyWriteExecute=true
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=true
+PrivateUsers=true
+ProtectSystem=strict
+ProtectHome=yes
+ProtectClock=true
+ProtectControlGroups=true
+ProtectKernelLogs=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectProc=invisible
+ProtectHostname=true
+RemoveIPC=true
+RestrictNamespaces=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictSUIDSGID=true
+RestrictRealtime=true
+# if your service crashes with "code=killed, status=31/SYS", you probably tried to run linux_i386 (32bit) binary on a amd64 host
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target
