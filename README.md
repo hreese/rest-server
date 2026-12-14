@@ -209,6 +209,13 @@ Objects are stored with the same layout as on disk and as used by restic's own S
 
 Uploads are streamed to the object store and verified on the fly; uploads whose content does not match their file name are aborted and never stored. rest-server refuses to overwrite existing files, but on S3 storage it checks for an existing file before uploading it rather than atomically. Two clients concurrently running `restic init` for the same repository can therefore both succeed, and the last one wins.
 
+To try S3 storage locally, or to run the tests against a real object store, start a [RustFS](https://rustfs.com) server in a container and point rest-server (or `RESTSERVER_TEST_S3_ENDPOINT` for `go test ./...`) at it:
+
+```sh
+docker run -d --rm -p 9000:9000 -e RUSTFS_ACCESS_KEY=test -e RUSTFS_SECRET_KEY=testsecret rustfs/rustfs:1.0.7
+AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=testsecret rest-server --no-auth --s3-endpoint http://127.0.0.1:9000 --s3-bucket restic
+```
+
 ## Prometheus support and Grafana dashboard
 
 The server can be started with `--prometheus` to expose [Prometheus](https://prometheus.io/) metrics at `/metrics`. If authentication is enabled, this endpoint requires authentication for the 'metrics' user, but this can be overridden with the `--prometheus-no-auth` flag.

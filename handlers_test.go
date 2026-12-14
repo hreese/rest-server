@@ -29,11 +29,14 @@ const (
 	realS3Storage     = "s3-real" // only if realS3EndpointEnv is set
 )
 
-// Set realS3EndpointEnv to an S3 endpoint URL (e.g. http://localhost:9000 for
-// MinIO) to additionally run the handler tests against a real S3 service.
-// Credentials are taken from AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY. The
-// tests use the bucket named in realS3BucketEnv (default "rest-server-test"),
-// below a random prefix that is removed afterwards.
+// Set realS3EndpointEnv to an S3 endpoint URL to additionally run the handler
+// tests against a real S3 service. Credentials are taken from
+// AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY. The tests use the bucket named
+// in realS3BucketEnv (default "rest-server-test"), below a random prefix that
+// is removed afterwards. For example, with a local RustFS server:
+//
+//	podman run -d --rm -p 19000:9000 -e RUSTFS_ACCESS_KEY=test -e RUSTFS_SECRET_KEY=testsecret docker.io/rustfs/rustfs:1.0.7
+//	RESTSERVER_TEST_S3_ENDPOINT=http://127.0.0.1:19000 AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=testsecret go test ./...
 const (
 	realS3EndpointEnv = "RESTSERVER_TEST_S3_ENDPOINT"
 	realS3BucketEnv   = "RESTSERVER_TEST_S3_BUCKET"
