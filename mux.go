@@ -1,6 +1,8 @@
 package restserver
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -11,6 +13,7 @@ import (
 	"github.com/gorilla/handlers"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/restic/rest-server/quota"
+	"github.com/restic/rest-server/storage"
 )
 
 func (s *Server) debugHandler(next http.Handler) http.Handler {
@@ -82,8 +85,34 @@ func (s *Server) wrapMetricsAuth(f http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+// newStorage returns the storage configured for server.
+func newStorage(ctx context.Context, server *Server) (storage.Storage, error) {
+	if server.S3Bucket == "" {
+		return storage.NewFilesystem(server.Path, server.GroupAccessibleRepos), nil
+	}
+	if server.GroupAccessibleRepos {
+		return nil, errors.New("group accessible repos are not supported with S3 storage")
+	}
+	return storage.NewS3(ctx, storage.S3Config{
+		Endpoint:     server.S3Endpoint,
+		Bucket:       server.S3Bucket,
+		Prefix:       server.S3Prefix,
+		Region:       server.S3Region,
+		BucketLookup: server.S3BucketLookup,
+	})
+}
+
 // NewHandler returns the master HTTP multiplexer/router.
 func NewHandler(server *Server) (http.Handler, error) {
+	ctx := context.Background()
+
+	st, err := newStorage(ctx, server)
+	if err != nil {
+		return nil, err
+	}
+	server.storage = st
+	log.Printf("Storage: %s", st)
+
 	if !server.NoAuth && server.ProxyAuthUsername == "" {
 		var err error
 		if server.HtpasswdPath == "" {
@@ -100,10 +129,11 @@ func NewHandler(server *Server) (http.Handler, error) {
 
 	if server.MaxRepoSize > 0 {
 		log.Printf("Initializing quota (can take a while)...")
-		qm, err := quota.New(server.Path, server.MaxRepoSize)
+		used, err := st.Size(ctx)
 		if err != nil {
 			return nil, err
 		}
+		qm := quota.New(server.MaxRepoSize, used)
 		server.quotaManager = qm
 		log.Printf("Quota initialized, currently using %.2f GiB", float64(qm.SpaceUsed())/GiB)
 	}

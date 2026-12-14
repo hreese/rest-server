@@ -43,12 +43,17 @@ Flags:
       --max-size int                 the maximum size of the repository in bytes
       --no-auth                      disable .htpasswd authentication
       --no-verify-upload             do not verify the integrity of uploaded data. DO NOT enable unless the rest-server runs on a very low-power device
-      --path string                  data directory (default "/tmp/restic")
+      --path string                  data directory (with --s3-bucket: only the default location of .htpasswd and TLS keys) (default "/tmp/restic")
       --private-repos                users can only access their private repo
       --prometheus                   enable Prometheus metrics
       --prometheus-no-auth           disable auth for Prometheus /metrics endpoint
       --proxy-auth-username string   specifies the HTTP header containing the username for proxy-based authentication
       --proxy-headers                trust proxy headers such as X-Forwarded-For (use when running behind a reverse proxy)
+      --s3-bucket string             store repositories in this S3 bucket instead of the data directory (created if missing)
+      --s3-bucket-lookup string      S3 bucket lookup style, one of (auto|dns|path) (default "auto")
+      --s3-endpoint URL              S3 endpoint URL, the scheme selects TLS (e.g. http://localhost:9000) (default "https://s3.amazonaws.com")
+      --s3-prefix string             key prefix for all repositories in the S3 bucket
+      --s3-region string             S3 region (default: detected for existing buckets, us-east-1 for new buckets)
       --tls                          turn on TLS support
       --tls-cert string              TLS certificate path
       --tls-key string               TLS key path
@@ -86,7 +91,7 @@ The `--append-only` mode allows creation of new backups but prevents deletion an
 
 To prevent your users from accessing each others' repositories, you may use the `--private-repos` flag which grants access only when a subdirectory with the same name as the user is specified in the repository URL. For example, user "foo" using the repository URLs `rest:https://foo:pass@host:8000/foo` or `rest:https://foo:pass@host:8000/foo/` would be granted access, but the same user using repository URLs `rest:https://foo:pass@host:8000/` or `rest:https://foo:pass@host:8000/foobar/` would be denied access. Users can also create their own subrepositories, like `/foo/bar/`.
 
-Rest Server uses exactly the same directory structure as local backend, so you should be able to access it both locally and via HTTP, even simultaneously.
+Rest Server uses exactly the same directory structure as local backend, so you should be able to access it both locally and via HTTP, even simultaneously. Instead of a local directory, repositories can also be stored in an S3 bucket, see [S3 storage](#s3-storage).
 
 ### Systemd
 
@@ -184,6 +189,25 @@ set by the proxy instead. This option is disabled by default.
 Warning: only enable this option if rest-server is reachable exclusively through
 a proxy you control, and that proxy sets or overwrites these headers. Otherwise
 clients can forge them and fake the addresses that show up in the log.
+
+## S3 storage
+
+Instead of a local directory, rest-server can store all repositories in a bucket of Amazon S3 or an S3-compatible object store such as MinIO, Ceph, Garage or Backblaze B2. Authentication, private repositories, append-only mode, `--max-size` and metrics work the same as with a local directory. restic clients still use the REST backend and never talk to the object store.
+
+```sh
+export AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=...
+rest-server --path /etc/rest-server --s3-endpoint https://s3.example.com --s3-bucket backups --s3-prefix rest-server
+```
+
+- `--s3-bucket` enables S3 storage. If the bucket does not exist, rest-server creates it in `--s3-region` and refuses to start if that fails.
+- `--s3-endpoint` defaults to AWS. Use `http://` for endpoints without TLS. Many self-hosted stores need `--s3-bucket-lookup path`.
+- Credentials are read from `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`, from `MINIO_ROOT_USER`/`MINIO_ROOT_PASSWORD` or `MINIO_ACCESS_KEY`/`MINIO_SECRET_KEY`, from `~/.aws/credentials` (honoring `AWS_PROFILE`), or from an IAM role, in this order. There are no command line flags for credentials.
+- `--path` holds no repository data, but remains the default location of `.htpasswd` and the TLS keys.
+- `--group-accessible-repos` cannot be combined with S3 storage.
+
+Objects are stored with the same layout as on disk and as used by restic's own S3 backend: the repository at `/alice/laptop` lives below `<prefix>/alice/laptop/`. You can therefore also access a repository directly with `restic -r s3:https://s3.example.com/backups/rest-server/alice/laptop`, and migrate repositories between a directory and S3 by copying the files, e.g. with `rclone sync`.
+
+Uploads are streamed to the object store and verified on the fly; uploads whose content does not match their file name are aborted and never stored. rest-server refuses to overwrite existing files, but on S3 storage it checks for an existing file before uploading it rather than atomically. Two clients concurrently running `restic init` for the same repository can therefore both succeed, and the last one wins.
 
 ## Prometheus support and Grafana dashboard
 

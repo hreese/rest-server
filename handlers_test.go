@@ -2,6 +2,7 @@ package restserver
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
@@ -10,45 +11,92 @@ import (
 	"net/http/httptest"
 	"os"
 	"path"
-	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
 	"testing"
 
+	"github.com/johannesboyne/gofakes3"
+	"github.com/johannesboyne/gofakes3/backend/s3mem"
 	"github.com/minio/sha256-simd"
+	"github.com/restic/rest-server/storage"
 )
 
-func TestJoin(t *testing.T) {
-	var tests = []struct {
-		base   string
-		names  []string
-		result string
-	}{
-		{"/", []string{"foo", "bar"}, "/foo/bar"},
-		{"/srv/server", []string{"foo", "bar"}, "/srv/server/foo/bar"},
-		{"/srv/server", []string{"foo", "..", "bar"}, "/srv/server/foo/bar"},
-		{"/srv/server", []string{"..", "bar"}, "/srv/server/bar"},
-		{"/srv/server", []string{".."}, "/srv/server"},
-		{"/srv/server", []string{"..", ".."}, "/srv/server"},
-		{"/srv/server", []string{"repo", "data"}, "/srv/server/repo/data"},
-		{"/srv/server", []string{"repo", "data", "..", ".."}, "/srv/server/repo/data"},
-		{"/srv/server", []string{"repo", "data", "..", "data", "..", "..", ".."}, "/srv/server/repo/data/data"},
+// Kinds of storage the handler tests run against.
+const (
+	filesystemStorage = "filesystem"
+	s3Storage         = "s3"      // in-process fake S3 server
+	realS3Storage     = "s3-real" // only if realS3EndpointEnv is set
+)
+
+// Set realS3EndpointEnv to an S3 endpoint URL (e.g. http://localhost:9000 for
+// MinIO) to additionally run the handler tests against a real S3 service.
+// Credentials are taken from AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY. The
+// tests use the bucket named in realS3BucketEnv (default "rest-server-test"),
+// below a random prefix that is removed afterwards.
+const (
+	realS3EndpointEnv = "RESTSERVER_TEST_S3_ENDPOINT"
+	realS3BucketEnv   = "RESTSERVER_TEST_S3_BUCKET"
+)
+
+// forEachStorage runs test once for each kind of storage.
+func forEachStorage(t *testing.T, test func(t *testing.T, kind string)) {
+	kinds := []string{filesystemStorage, s3Storage}
+	if os.Getenv(realS3EndpointEnv) != "" {
+		kinds = append(kinds, realS3Storage)
 	}
-
-	for _, test := range tests {
-		t.Run("", func(t *testing.T) {
-			got, err := join(filepath.FromSlash(test.base), test.names...)
-			if err != nil {
-				t.Fatal(err)
-			}
-
-			want := filepath.FromSlash(test.result)
-			if got != want {
-				t.Fatalf("wrong result returned, want %v, got %v", want, got)
-			}
+	for _, kind := range kinds {
+		t.Run(kind, func(t *testing.T) {
+			test(t, kind)
 		})
 	}
+}
+
+// useRealS3 configures conf to use S3 storage on the service configured in
+// the environment, below a random prefix.
+func useRealS3(t *testing.T, conf *Server) {
+	buf := make([]byte, 8)
+	if _, err := rand.Read(buf); err != nil {
+		t.Fatal(err)
+	}
+
+	conf.S3Endpoint = os.Getenv(realS3EndpointEnv)
+	conf.S3Bucket = os.Getenv(realS3BucketEnv)
+	if conf.S3Bucket == "" {
+		conf.S3Bucket = "rest-server-test"
+	}
+	conf.S3Prefix = "test-" + hex.EncodeToString(buf)
+}
+
+// removeAll removes all files of st.
+func removeAll(t *testing.T, st storage.Storage) {
+	ctx := context.Background()
+	var names []string
+	err := st.List(ctx, "", func(name string, _ int64) error {
+		names = append(names, name)
+		return nil
+	})
+	if err != nil {
+		t.Errorf("listing files for removal failed: %v", err)
+	}
+	for _, name := range names {
+		if err := st.Remove(ctx, name); err != nil {
+			t.Errorf("removing %v failed: %v", name, err)
+		}
+	}
+}
+
+// useFakeS3 configures conf to use S3 storage on an in-process fake S3
+// server.
+func useFakeS3(t *testing.T, conf *Server) {
+	srv := httptest.NewServer(gofakes3.New(s3mem.New(), gofakes3.WithLogger(gofakes3.DiscardLog())).Server())
+	t.Cleanup(srv.Close)
+
+	t.Setenv("AWS_ACCESS_KEY_ID", "test")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "test")
+	conf.S3Endpoint = srv.URL
+	conf.S3Bucket = "restic"
+	conf.S3Prefix = "rest-server"
 }
 
 // declare a few helper functions
@@ -164,7 +212,7 @@ func createOverwriteDeleteSeq(t testing.TB, path string, data string) []TestRequ
 	return req
 }
 
-func createTestHandler(t *testing.T, conf *Server) (http.Handler, string, string, string, func()) {
+func createTestHandler(t *testing.T, conf *Server, kind string) (http.Handler, string, string, string, func()) {
 	buf := make([]byte, 32)
 	_, err := io.ReadFull(rand.Reader, buf)
 	if err != nil {
@@ -189,21 +237,34 @@ func createTestHandler(t *testing.T, conf *Server) (http.Handler, string, string
 	}
 
 	conf.Path = tempdir
+	switch kind {
+	case s3Storage:
+		useFakeS3(t, conf)
+	case realS3Storage:
+		useRealS3(t, conf)
+	}
 	mux, err := NewHandler(conf)
 	if err != nil {
 		t.Fatalf("error from NewHandler: %v", err)
+	}
+	if kind == realS3Storage {
+		t.Cleanup(func() { removeAll(t, conf.storage) })
 	}
 	return mux, data, fileID, tempdir, cleanup
 }
 
 // TestResticAppendOnlyHandler runs tests on the restic handler code, especially in append-only mode.
 func TestResticAppendOnlyHandler(t *testing.T) {
+	forEachStorage(t, testResticAppendOnlyHandler)
+}
+
+func testResticAppendOnlyHandler(t *testing.T, kind string) {
 	mux, data, fileID, _, cleanup := createTestHandler(t, &Server{
 		AppendOnly:   true,
 		NoAuth:       true,
 		Debug:        true,
 		PanicOnError: true,
-	})
+	}, kind)
 	defer cleanup()
 
 	var tests = []struct {
@@ -299,11 +360,15 @@ func createIdempotentDeleteSeq(t testing.TB, path string, data string) []TestReq
 
 // TestResticHandler runs tests on the restic handler code, especially in append-only mode.
 func TestResticHandler(t *testing.T) {
+	forEachStorage(t, testResticHandler)
+}
+
+func testResticHandler(t *testing.T, kind string) {
 	mux, data, fileID, _, cleanup := createTestHandler(t, &Server{
 		NoAuth:       true,
 		Debug:        true,
 		PanicOnError: true,
-	})
+	}, kind)
 	defer cleanup()
 
 	var tests = []struct {
@@ -334,7 +399,7 @@ func TestResticErrorHandler(t *testing.T) {
 		AppendOnly: true,
 		NoAuth:     true,
 		Debug:      true,
-	})
+	}, filesystemStorage)
 	defer cleanup()
 
 	var tests = []struct {
@@ -379,11 +444,15 @@ func TestResticErrorHandler(t *testing.T) {
 }
 
 func TestEmptyList(t *testing.T) {
+	forEachStorage(t, testEmptyList)
+}
+
+func testEmptyList(t *testing.T, kind string) {
 	mux, _, _, _, cleanup := createTestHandler(t, &Server{
 		AppendOnly: true,
 		NoAuth:     true,
 		Debug:      true,
-	})
+	}, kind)
 	defer cleanup()
 
 	// create the repo
@@ -403,30 +472,38 @@ func TestEmptyList(t *testing.T) {
 }
 
 func TestListWithUnexpectedFiles(t *testing.T) {
-	mux, _, _, tempdir, cleanup := createTestHandler(t, &Server{
+	forEachStorage(t, testListWithUnexpectedFiles)
+}
+
+func testListWithUnexpectedFiles(t *testing.T, kind string) {
+	conf := &Server{
 		AppendOnly: true,
 		NoAuth:     true,
 		Debug:      true,
-	})
+	}
+	mux, _, _, _, cleanup := createTestHandler(t, conf, kind)
 	defer cleanup()
 
 	// create the repo
 	checkRequest(t, mux.ServeHTTP,
 		newRequest(t, "POST", "/?create=true", nil),
 		[]wantFunc{wantCode(http.StatusOK)})
-	err := os.WriteFile(path.Join(tempdir, "data", "temp"), []byte{}, 0o666)
-	if err != nil {
-		t.Fatalf("creating unexpected file failed: %v", err)
+	// files directly in data/ and in subdirectories of other types are ignored
+	for _, name := range []string{"data/temp", "keys/sub/file"} {
+		err := conf.storage.Save(context.Background(), name, strings.NewReader(""), 0, false)
+		if err != nil {
+			t.Fatalf("creating unexpected file failed: %v", err)
+		}
 	}
 
-	for i := 1; i <= 2; i++ {
-		req := newRequest(t, "GET", "/data/", nil)
-		if i == 2 {
-			req.Header.Set("Accept", "application/vnd.x.restic.rest.v2")
-		}
+	for _, accept := range []string{"application/vnd.x.restic.rest.v1", "application/vnd.x.restic.rest.v2"} {
+		for _, typ := range []string{"data", "keys"} {
+			req := newRequest(t, "GET", "/"+typ+"/", nil)
+			req.Header.Set("Accept", accept)
 
-		checkRequest(t, mux.ServeHTTP, req,
-			[]wantFunc{wantCode(http.StatusOK)})
+			checkRequest(t, mux.ServeHTTP, req,
+				[]wantFunc{wantCode(http.StatusOK), wantBody("[]")})
+		}
 	}
 }
 
@@ -520,12 +597,16 @@ func (d *delayErrorReader) Read(_ []byte) (int, error) {
 
 // TestAbortedRequest runs tests with concurrent upload requests for the same file.
 func TestAbortedRequest(t *testing.T) {
+	forEachStorage(t, testAbortedRequest)
+}
+
+func testAbortedRequest(t *testing.T, kind string) {
 	// the race condition doesn't happen for append-only repositories
 	mux, _, _, _, cleanup := createTestHandler(t, &Server{
 		NoAuth:       true,
 		Debug:        true,
 		PanicOnError: true,
-	})
+	}, kind)
 	defer cleanup()
 
 	// create the repo
@@ -550,6 +631,7 @@ func TestAbortedRequest(t *testing.T) {
 
 		t.Logf("start first upload")
 		req := newRequest(t, "POST", "/data/"+id, dataReader)
+		req.ContentLength = -1 // unknown, as for a server request without Content-Length
 		rr := httptest.NewRecorder()
 		mux.ServeHTTP(rr, req)
 		t.Logf("first upload done, response %v (%v)", rr.Code, rr.Result().Status)

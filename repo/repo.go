@@ -1,27 +1,22 @@
 package repo
 
 import (
-	"encoding/hex"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
-	"math/rand"
 	"net/http"
-	"os"
-	"path/filepath"
+	"path"
 	"regexp"
-	"runtime"
-	"strconv"
 	"strings"
-	"sync"
-	"syscall"
 	"time"
 
-	"github.com/minio/sha256-simd"
 	"github.com/miolini/datacounter"
 	"github.com/restic/rest-server/quota"
+	"github.com/restic/rest-server/storage"
 )
 
 // Options are options for the Handler accepted by New
@@ -36,59 +31,25 @@ type Options struct {
 
 	BlobMetricFunc BlobMetricFunc
 	QuotaManager   *quota.Manager
-	FsyncWarning   *sync.Once
-
-	// If set makes files group accessible
-	GroupAccessible bool
-
-	// Defaults dir and file mode
-	dirMode  os.FileMode
-	fileMode os.FileMode
 }
 
-// DefaultDirMode is the file mode used for directory creation if not
-// overridden in the Options
-const DefaultDirMode os.FileMode = 0700
-
-// DefaultFileMode is the file mode used for file creation if not
-// overridden in the Options
-const DefaultFileMode os.FileMode = 0600
-
-// GroupAccessibleDirMode is the file mode used for directory creation when
-// group access is enabled
-const GroupAccessibleDirMode os.FileMode = 0770
-
-// GroupAccessibleFileMode is the file mode used for file creation when
-// group access is enabled
-const GroupAccessibleFileMode os.FileMode = 0660
-
 // New creates a new Handler for a single Restic backup repo.
-// path is the full filesystem path to this repo directory.
+// st is the storage holding the repo, repoPath the slash-separated
+// repository path within st ("" for the root repository).
 // opt is a set of options.
-func New(path string, opt Options) (*Handler, error) {
-	if path == "" {
-		return nil, fmt.Errorf("path is required")
-	}
-
-	opt.dirMode = DefaultDirMode
-	opt.fileMode = DefaultFileMode
-
-	if opt.GroupAccessible {
-		opt.dirMode = GroupAccessibleDirMode
-		opt.fileMode = GroupAccessibleFileMode
-	}
-
-	h := Handler{
-		path: path,
+func New(st storage.Storage, repoPath string, opt Options) *Handler {
+	return &Handler{
+		st:   st,
+		path: repoPath,
 		opt:  opt,
 	}
-	return &h, nil
 }
 
 // Handler handles all REST API requests for a single Restic backup repo
 // Spec: https://restic.readthedocs.io/en/latest/100_references.html#rest-backend
 type Handler struct {
-	path string // filesystem path of repo
+	st   storage.Storage
+	path string // repository path within st
 	opt  Options
 }
 
@@ -103,10 +64,6 @@ func httpMethodNotAllowed(w http.ResponseWriter, allowed []string) {
 	w.Header().Set("Allow", strings.Join(allowed, ", "))
 	httpDefaultError(w, http.StatusMethodNotAllowed)
 }
-
-// errFileContentDoesntMatchHash is the error raised when the file content hash
-// doesn't match the hash provided in the URL
-var errFileContentDoesntMatchHash = errors.New("file content does not match hash")
 
 // BlobPathRE matches valid blob URI paths with optional object IDs
 var BlobPathRE = regexp.MustCompile(`^/(data|index|keys|locks|snapshots)/([0-9a-f]{64})?$`)
@@ -211,14 +168,14 @@ func (h *Handler) getObject(urlPath string) (objectType, objectID string) {
 	return m[1], m[2]
 }
 
-// getSubPath returns the path for a file or subdir in the root of the repo.
-func (h *Handler) getSubPath(name string) string {
-	return filepath.Join(h.path, name)
+// configName returns the storage name of the repo's config file.
+func (h *Handler) configName() string {
+	return path.Join(h.path, "config")
 }
 
-// getObjectPath returns the path for an object file in the repo.
+// objectName returns the storage name for an object file in the repo.
 // The passed in objectType and objectID must be valid due to earlier validation
-func (h *Handler) getObjectPath(objectType, objectID string) string {
+func (h *Handler) objectName(objectType, objectID string) string {
 	// If we hit an error, this is a programming error, because all of these
 	// must have been validated before. We still check them here as a safeguard.
 	if objectType == "" || objectID == "" {
@@ -227,13 +184,13 @@ func (h *Handler) getObjectPath(objectType, objectID string) string {
 	if isHashed(objectType) {
 		if len(objectID) < 2 {
 			// Should never happen, because BlobPathRE checked this
-			panic("getObjectPath: objectID shorter than 2 chars")
+			panic("objectName: objectID shorter than 2 chars")
 		}
 		// Added another dir in between with the first two characters of the hash
-		return filepath.Join(h.path, objectType, objectID[:2], objectID)
+		return path.Join(h.path, objectType, objectID[:2], objectID)
 	}
 
-	return filepath.Join(h.path, objectType, objectID)
+	return path.Join(h.path, objectType, objectID)
 }
 
 // sendMetric calls op.BlobMetricFunc if set. See its signature for details.
@@ -255,46 +212,39 @@ func (h *Handler) incrementRepoSpaceUsage(by int64) {
 	}
 }
 
-// wrapFileWriter wraps the file writer if repo quota are enabled, and returns it
-// as is if not.
-// If an error occurs, it returns both an error and the appropriate HTTP error code.
-func (h *Handler) wrapFileWriter(r *http.Request, w io.Writer) (io.Writer, int, error) {
-	if h.opt.QuotaManager == nil {
-		return w, 0, nil // unmodified
-	}
-	return h.opt.QuotaManager.WrapWriter(r, w)
-}
-
 // checkConfig checks whether a configuration exists.
-func (h *Handler) checkConfig(w http.ResponseWriter, _ *http.Request) {
+func (h *Handler) checkConfig(w http.ResponseWriter, r *http.Request) {
 	if h.opt.Debug {
 		log.Println("checkConfig()")
 	}
-	cfg := h.getSubPath("config")
 
-	st, err := os.Stat(cfg)
+	size, err := h.st.Stat(r.Context(), h.configName())
 	if err != nil {
-		h.fileAccessError(w, err)
+		h.storageError(w, err)
 		return
 	}
 
-	w.Header().Add("Content-Length", fmt.Sprint(st.Size()))
+	w.Header().Add("Content-Length", fmt.Sprint(size))
 }
 
 // getConfig allows for a config to be retrieved.
-func (h *Handler) getConfig(w http.ResponseWriter, _ *http.Request) {
+func (h *Handler) getConfig(w http.ResponseWriter, r *http.Request) {
 	if h.opt.Debug {
 		log.Println("getConfig()")
 	}
-	cfg := h.getSubPath("config")
 
-	bytes, err := os.ReadFile(cfg)
+	f, err := h.st.Open(r.Context(), h.configName())
 	if err != nil {
-		h.fileAccessError(w, err)
+		h.storageError(w, err)
 		return
 	}
+	defer func() {
+		_ = f.Close()
+	}()
 
-	_, _ = w.Write(bytes)
+	if _, err := io.Copy(w, f); err != nil && h.opt.Debug {
+		log.Print(err)
+	}
 }
 
 // saveConfig allows for a config to be saved.
@@ -302,31 +252,9 @@ func (h *Handler) saveConfig(w http.ResponseWriter, r *http.Request) {
 	if h.opt.Debug {
 		log.Println("saveConfig()")
 	}
-	cfg := h.getSubPath("config")
 
-	f, err := os.OpenFile(cfg, os.O_CREATE|os.O_WRONLY|os.O_EXCL, h.opt.fileMode)
-	if err != nil {
-		if h.opt.Debug {
-			log.Print(err)
-		}
-		if os.IsExist(err) {
-			httpDefaultError(w, http.StatusForbidden)
-		} else {
-			h.internalServerError(w, err)
-		}
-		return
-	}
-
-	_, err = io.Copy(f, r.Body)
-	if err != nil {
-		_ = f.Close()
-		h.internalServerError(w, err)
-		return
-	}
-
-	err = f.Close()
-	if err != nil {
-		h.internalServerError(w, err)
+	if err := h.st.Save(r.Context(), h.configName(), r.Body, r.ContentLength, true); err != nil {
+		h.saveError(w, err)
 		return
 	}
 
@@ -334,7 +262,7 @@ func (h *Handler) saveConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 // deleteConfig removes a config.
-func (h *Handler) deleteConfig(w http.ResponseWriter, _ *http.Request) {
+func (h *Handler) deleteConfig(w http.ResponseWriter, r *http.Request) {
 	if h.opt.Debug {
 		log.Println("deleteConfig()")
 	}
@@ -344,15 +272,8 @@ func (h *Handler) deleteConfig(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 
-	cfg := h.getSubPath("config")
-
-	if err := os.Remove(cfg); err != nil {
-		// ignore not exist errors to make deleting idempotent, which is
-		// necessary to properly handle request retries
-		if !errors.Is(err, os.ErrNotExist) {
-			h.fileAccessError(w, err)
-		}
-		return
+	if err := h.st.Remove(r.Context(), h.configName()); err != nil {
+		h.storageError(w, err)
 	}
 }
 
@@ -361,83 +282,17 @@ const (
 	mimeTypeAPIV2 = "application/vnd.x.restic.rest.v2"
 )
 
-// listBlobs lists all blobs of a given type in an arbitrary order.
-func (h *Handler) listBlobs(w http.ResponseWriter, r *http.Request) {
-	if h.opt.Debug {
-		log.Println("listBlobs()")
-	}
-
-	switch r.Header.Get("Accept") {
-	case mimeTypeAPIV2:
-		h.listBlobsV2(w, r)
-	default:
-		h.listBlobsV1(w, r)
-	}
-}
-
-// listBlobsV1 lists all blobs of a given type in an arbitrary order.
-// TODO: unify listBlobsV1 and listBlobsV2
-func (h *Handler) listBlobsV1(w http.ResponseWriter, r *http.Request) {
-	if h.opt.Debug {
-		log.Println("listBlobsV1()")
-	}
-	objectType, _ := h.getObject(r.URL.Path)
-	if objectType == "" {
-		h.internalServerError(w, fmt.Errorf(
-			"cannot determine object type: %s", r.URL.Path))
-		return
-	}
-	path := h.getSubPath(objectType)
-
-	items, err := os.ReadDir(path)
-	if err != nil {
-		h.fileAccessError(w, err)
-		return
-	}
-
-	names := []string{}
-	for _, i := range items {
-		if isHashed(objectType) {
-			if !i.IsDir() {
-				// ignore files in intermediate directories
-				continue
-			}
-			subpath := filepath.Join(path, i.Name())
-			var subitems []os.DirEntry
-			subitems, err = os.ReadDir(subpath)
-			if err != nil {
-				h.fileAccessError(w, err)
-				return
-			}
-			for _, f := range subitems {
-				names = append(names, f.Name())
-			}
-		} else {
-			names = append(names, i.Name())
-		}
-	}
-
-	data, err := json.Marshal(names)
-	if err != nil {
-		h.internalServerError(w, err)
-		return
-	}
-
-	w.Header().Set("Content-Type", mimeTypeAPIV1)
-	_, _ = w.Write(data)
-}
-
 // Blob represents a single blob, its name and its size.
 type Blob struct {
 	Name string `json:"name"`
 	Size int64  `json:"size"`
 }
 
-// listBlobsV2 lists all blobs of a given type, together with their sizes, in an arbitrary order.
-// TODO: unify listBlobsV1 and listBlobsV2
-func (h *Handler) listBlobsV2(w http.ResponseWriter, r *http.Request) {
+// listBlobs lists all blobs of a given type in an arbitrary order. API v2
+// clients also receive the sizes.
+func (h *Handler) listBlobs(w http.ResponseWriter, r *http.Request) {
 	if h.opt.Debug {
-		log.Println("listBlobsV2()")
+		log.Println("listBlobs()")
 	}
 
 	objectType, _ := h.getObject(r.URL.Path)
@@ -446,53 +301,46 @@ func (h *Handler) listBlobsV2(w http.ResponseWriter, r *http.Request) {
 			"cannot determine object type: %s", r.URL.Path))
 		return
 	}
-	path := h.getSubPath(objectType)
 
-	items, err := os.ReadDir(path)
+	blobs := []Blob{}
+	err := h.st.List(r.Context(), path.Join(h.path, objectType), func(name string, size int64) error {
+		if isHashed(objectType) {
+			// files are stored in intermediate directories, ignore others
+			_, file, ok := strings.Cut(name, "/")
+			if !ok {
+				return nil
+			}
+			name = file
+		}
+		if name == "" || strings.Contains(name, "/") {
+			return nil
+		}
+		blobs = append(blobs, Blob{Name: name, Size: size})
+		return nil
+	})
 	if err != nil {
-		h.fileAccessError(w, err)
+		h.storageError(w, err)
 		return
 	}
 
-	blobs := []Blob{}
-	for _, i := range items {
-		if isHashed(objectType) {
-			if !i.IsDir() {
-				// ignore files in intermediate directories
-				continue
-			}
-			subpath := filepath.Join(path, i.Name())
-			var subitems []os.DirEntry
-			subitems, err = os.ReadDir(subpath)
-			if err != nil {
-				h.fileAccessError(w, err)
-				return
-			}
-			for _, f := range subitems {
-				fi, err := f.Info()
-				if err != nil {
-					h.fileAccessError(w, err)
-					return
-				}
-				blobs = append(blobs, Blob{Name: f.Name(), Size: fi.Size()})
-			}
-		} else {
-			fi, err := i.Info()
-			if err != nil {
-				h.fileAccessError(w, err)
-				return
-			}
-			blobs = append(blobs, Blob{Name: i.Name(), Size: fi.Size()})
+	var data []byte
+	mimeType := mimeTypeAPIV2
+	if r.Header.Get("Accept") == mimeTypeAPIV2 {
+		data, err = json.Marshal(blobs)
+	} else {
+		mimeType = mimeTypeAPIV1
+		names := make([]string, len(blobs))
+		for i, b := range blobs {
+			names[i] = b.Name
 		}
+		data, err = json.Marshal(names)
 	}
-
-	data, err := json.Marshal(blobs)
 	if err != nil {
 		h.internalServerError(w, err)
 		return
 	}
 
-	w.Header().Set("Content-Type", mimeTypeAPIV2)
+	w.Header().Set("Content-Type", mimeType)
 	_, _ = w.Write(data)
 }
 
@@ -508,15 +356,14 @@ func (h *Handler) checkBlob(w http.ResponseWriter, r *http.Request) {
 			"cannot determine object type or id: %s", r.URL.Path))
 		return
 	}
-	path := h.getObjectPath(objectType, objectID)
 
-	st, err := os.Stat(path)
+	size, err := h.st.Stat(r.Context(), h.objectName(objectType, objectID))
 	if err != nil {
-		h.fileAccessError(w, err)
+		h.storageError(w, err)
 		return
 	}
 
-	w.Header().Add("Content-Length", fmt.Sprint(st.Size()))
+	w.Header().Add("Content-Length", fmt.Sprint(size))
 }
 
 // getBlob retrieves a blob from the repository.
@@ -531,11 +378,10 @@ func (h *Handler) getBlob(w http.ResponseWriter, r *http.Request) {
 			"cannot determine object type or id: %s", r.URL.Path))
 		return
 	}
-	path := h.getObjectPath(objectType, objectID)
 
-	file, err := os.Open(path)
+	file, err := h.st.Open(r.Context(), h.objectName(objectType, objectID))
 	if err != nil {
-		h.fileAccessError(w, err)
+		h.storageError(w, err)
 		return
 	}
 
@@ -562,171 +408,46 @@ func (h *Handler) saveBlob(w http.ResponseWriter, r *http.Request) {
 			"cannot determine object type or id: %s", r.URL.Path))
 		return
 	}
-	path := h.getObjectPath(objectType, objectID)
+	name := h.objectName(objectType, objectID)
 
-	_, err := os.Stat(path)
+	_, err := h.st.Stat(r.Context(), name)
 	if err == nil {
 		httpDefaultError(w, http.StatusForbidden)
 		return
 	}
-	if !os.IsNotExist(err) {
+	if !errors.Is(err, fs.ErrNotExist) {
 		h.internalServerError(w, err)
 		return
 	}
 
-	tmpFn := filepath.Join(filepath.Dir(path), objectID+".rest-server-temp")
-	tf, err := tempFile(tmpFn, h.opt.fileMode)
-	if os.IsNotExist(err) {
-		// the error is caused by a missing directory, create it and retry
-		mkdirErr := os.MkdirAll(filepath.Dir(path), h.opt.dirMode)
-		if mkdirErr != nil {
-			log.Print(mkdirErr)
-		} else {
-			// try again
-			tf, err = tempFile(tmpFn, h.opt.fileMode)
-		}
-	}
-	if err != nil {
-		h.internalServerError(w, err)
-		return
+	var rd io.Reader = r.Body
+	if !h.opt.NoVerifyUpload {
+		// reject if file content doesn't match file name
+		rd = newVerifyingReader(rd, objectID)
 	}
 
 	// ensure this blob does not put us over the quota size limit (if there is one)
-	outFile, errCode, err := h.wrapFileWriter(r, tf)
-	if err != nil {
-		_ = tf.Close()
-		_ = os.Remove(tf.Name())
-		if h.opt.Debug {
-			log.Println(err)
-		}
-		httpDefaultError(w, errCode)
-		return
-	}
-
-	var written int64
-
-	if h.opt.NoVerifyUpload {
-		// just write the file without checking the contents
-		written, err = io.Copy(outFile, r.Body)
-	} else {
-		// calculate hash for current request
-		hasher := sha256.New()
-		written, err = io.Copy(outFile, io.TeeReader(r.Body, hasher))
-
-		// reject if file content doesn't match file name
-		if err == nil && hex.EncodeToString(hasher.Sum(nil)) != objectID {
-			err = errFileContentDoesntMatchHash
-		}
-	}
-
-	if err != nil {
-		_ = tf.Close()
-		_ = os.Remove(tf.Name())
-		h.incrementRepoSpaceUsage(-written)
-		if h.opt.Debug {
-			log.Print(err)
-		}
-		var pathError *os.PathError
-		if errors.As(err, &pathError) && (pathError.Err == syscall.ENOSPC ||
-			pathError.Err == syscall.EDQUOT) {
-			// The error is disk-related (no space left, no quota left),
-			// notify the client using the correct HTTP status
-			httpDefaultError(w, http.StatusInsufficientStorage)
-		} else if errors.Is(err, errFileContentDoesntMatchHash) ||
-			errors.Is(err, io.ErrUnexpectedEOF) ||
-			errors.Is(err, http.ErrMissingBoundary) ||
-			errors.Is(err, http.ErrNotMultipart) {
-			// The error is connection-related, send a client-side HTTP status
-			httpDefaultError(w, http.StatusBadRequest)
-		} else {
-			// Otherwise we have a different internal error, reply with
-			// server-side HTTP status
-			h.internalServerError(w, err)
-		}
-		return
-	}
-
-	syncNotSup, err := syncFile(tf)
-	if err != nil {
-		_ = tf.Close()
-		_ = os.Remove(tf.Name())
-		h.incrementRepoSpaceUsage(-written)
-		h.internalServerError(w, err)
-		return
-	}
-
-	if err := tf.Close(); err != nil {
-		_ = os.Remove(tf.Name())
-		h.incrementRepoSpaceUsage(-written)
-		h.internalServerError(w, err)
-		return
-	}
-
-	if err := os.Rename(tf.Name(), path); err != nil {
-		_ = os.Remove(tf.Name())
-		h.incrementRepoSpaceUsage(-written)
-		h.internalServerError(w, err)
-		return
-	}
-
-	if syncNotSup {
-		h.opt.FsyncWarning.Do(func() {
-			log.Print("WARNING: fsync is not supported by the data storage. This can lead to data loss, if the system crashes or the storage is unexpectedly disconnected.")
-		})
-	} else {
-		if err := syncDir(filepath.Dir(path)); err != nil {
-			// Don't call os.Remove(path) as this is prone to race conditions with parallel upload retries
-			h.internalServerError(w, err)
+	if h.opt.QuotaManager != nil {
+		var errCode int
+		rd, errCode, err = h.opt.QuotaManager.WrapReader(r, rd)
+		if err != nil {
+			if h.opt.Debug {
+				log.Println(err)
+			}
+			httpDefaultError(w, errCode)
 			return
 		}
 	}
 
-	h.sendMetric(objectType, BlobWrite, uint64(written))
-}
-
-// tempFile implements a custom version of os.CreateTemp which allows modifying the file permissions
-func tempFile(fn string, perm os.FileMode) (f *os.File, err error) {
-	for range 10 {
-		name := fn + strconv.FormatInt(rand.Int63(), 10)
-		f, err = os.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, perm)
-		if os.IsExist(err) {
-			continue
-		}
-		break
-	}
-	return
-}
-
-func syncFile(f *os.File) (bool, error) {
-	err := f.Sync()
-	// Ignore error if filesystem does not support fsync.
-	syncNotSup := err != nil && (errors.Is(err, syscall.ENOTSUP) || isMacENOTTY(err))
-	if syncNotSup {
-		err = nil
-	}
-	return syncNotSup, err
-}
-
-func syncDir(dirname string) error {
-	if runtime.GOOS == "windows" {
-		// syncing a directory is not possible on windows
-		return nil
+	// counts exactly the bytes the quota reader has added to the usage
+	counter := datacounter.NewReaderCounter(rd)
+	if err := h.st.Save(r.Context(), name, counter, r.ContentLength, false); err != nil {
+		h.incrementRepoSpaceUsage(-int64(counter.Count()))
+		h.saveError(w, err)
+		return
 	}
 
-	dir, err := os.Open(dirname)
-	if err != nil {
-		return err
-	}
-	err = dir.Sync()
-	// Ignore error if filesystem does not support fsync.
-	if errors.Is(err, syscall.ENOTSUP) || errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.EINVAL) {
-		err = nil
-	}
-	if err != nil {
-		_ = dir.Close()
-		return err
-	}
-	return dir.Close()
+	h.sendMetric(objectType, BlobWrite, counter.Count())
 }
 
 // deleteBlob deletes a blob from the repository.
@@ -746,22 +467,19 @@ func (h *Handler) deleteBlob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	path := h.getObjectPath(objectType, objectID)
+	name := h.objectName(objectType, objectID)
 
 	var size int64
 	if h.needSize() {
-		stat, err := os.Stat(path)
-		if err == nil {
-			size = stat.Size()
+		if n, err := h.st.Stat(r.Context(), name); err == nil {
+			size = n
 		}
 	}
 
-	if err := os.Remove(path); err != nil {
-		// ignore not exist errors to make deleting idempotent, which is
-		// necessary to properly handle request retries
-		if !errors.Is(err, os.ErrNotExist) {
-			h.fileAccessError(w, err)
-		}
+	// removing a missing file succeeds to make deleting idempotent, which
+	// is necessary to properly handle request retries
+	if err := h.st.Remove(r.Context(), name); err != nil {
+		h.storageError(w, err)
 		return
 	}
 
@@ -780,23 +498,23 @@ func (h *Handler) createRepo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	log.Printf("Creating repository directories in %s\n", h.path)
+	log.Printf("Creating repository /%s in %s\n", h.path, h.st)
 
-	if err := os.MkdirAll(h.path, h.opt.dirMode); err != nil {
+	ctx := r.Context()
+	if err := h.st.CreateDir(ctx, h.path); err != nil {
 		h.internalServerError(w, err)
 		return
 	}
 
 	for _, d := range ObjectTypes {
-		if err := os.Mkdir(filepath.Join(h.path, d), h.opt.dirMode); err != nil && !os.IsExist(err) {
+		if err := h.st.CreateDir(ctx, path.Join(h.path, d)); err != nil {
 			h.internalServerError(w, err)
 			return
 		}
 	}
 
 	for i := range 256 {
-		dirPath := filepath.Join(h.path, "data", fmt.Sprintf("%02x", i))
-		if err := os.Mkdir(dirPath, h.opt.dirMode); err != nil && !os.IsExist(err) {
+		if err := h.st.CreateDir(ctx, path.Join(h.path, "data", fmt.Sprintf("%02x", i))); err != nil {
 			h.internalServerError(w, err)
 			return
 		}
@@ -814,17 +532,43 @@ func (h *Handler) internalServerError(w http.ResponseWriter, err error) {
 	httpDefaultError(w, http.StatusInternalServerError)
 }
 
-// fileAccessError is called to report an error that occurred while
-// accessing a file. If the does not exist, the corresponding http status code
+// storageError is called to report an error that occurred while accessing
+// the storage. If the file does not exist, the corresponding http status code
 // will be returned to the client. All other errors are passed on to
 // internalServerError
-func (h *Handler) fileAccessError(w http.ResponseWriter, err error) {
+func (h *Handler) storageError(w http.ResponseWriter, err error) {
 	if h.opt.Debug {
 		log.Print(err)
 	}
-	if errors.Is(err, os.ErrNotExist) {
+	if errors.Is(err, fs.ErrNotExist) {
 		httpDefaultError(w, http.StatusNotFound)
 	} else {
+		h.internalServerError(w, err)
+	}
+}
+
+// saveError is called to report an error that occurred while saving a file.
+func (h *Handler) saveError(w http.ResponseWriter, err error) {
+	if h.opt.Debug {
+		log.Print(err)
+	}
+	switch {
+	case errors.Is(err, fs.ErrExist):
+		httpDefaultError(w, http.StatusForbidden)
+	case errors.Is(err, storage.ErrInsufficientStorage) ||
+		errors.Is(err, quota.ErrSizeExceeded):
+		// no space or quota left, notify the client using the correct HTTP status
+		httpDefaultError(w, http.StatusInsufficientStorage)
+	case errors.Is(err, errFileContentDoesntMatchHash) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, http.ErrMissingBoundary) ||
+		errors.Is(err, http.ErrNotMultipart) ||
+		errors.Is(err, context.Canceled):
+		// The error is connection-related, send a client-side HTTP status
+		httpDefaultError(w, http.StatusBadRequest)
+	default:
+		// Otherwise we have a different internal error, reply with
+		// server-side HTTP status
 		h.internalServerError(w, err)
 	}
 }

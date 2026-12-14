@@ -1,17 +1,15 @@
 package restserver
 
 import (
-	"errors"
 	"log"
 	"net/http"
-	"path"
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 
 	"github.com/restic/rest-server/quota"
 	"github.com/restic/rest-server/repo"
+	"github.com/restic/rest-server/storage"
 )
 
 // Server encapsulates the rest-server's settings and repo management logic
@@ -38,9 +36,17 @@ type Server struct {
 	GroupAccessibleRepos bool
 	ProxyHeaders         bool
 
+	// S3 storage is used instead of the directory Path if S3Bucket is set.
+	// See storage.S3Config for the meaning of the fields.
+	S3Endpoint     string
+	S3Bucket       string
+	S3Prefix       string
+	S3Region       string
+	S3BucketLookup string
+
 	htpasswdFile *HtpasswdFile
 	quotaManager *quota.Manager
-	fsyncWarning sync.Once
+	storage      storage.Storage
 }
 
 // MaxFolderDepth is the maxDepth param passed to splitURLPath.
@@ -54,7 +60,7 @@ func httpDefaultError(w http.ResponseWriter, code int) {
 }
 
 // ServeHTTP makes this server an http.Handler. It handles the administrative
-// part of the request (figuring out the filesystem location, performing
+// part of the request (figuring out the repository path, performing
 // authentication, etc) and then passes it on to repo.Handler for actual
 // REST API processing.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -82,34 +88,18 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Determine filesystem path for this repo
-	fsPath, err := join(s.Path, folderPath...)
-	if err != nil {
-		// We did not expect an error at this stage, because we just checked the path
-		log.Printf("Unexpected join error for path %q", r.URL.Path)
-		httpDefaultError(w, http.StatusNotFound)
-		return
-	}
-
 	// Pass the request to the repo.Handler
 	opt := repo.Options{
-		AppendOnly:      s.AppendOnly,
-		Debug:           s.Debug,
-		QuotaManager:    s.quotaManager, // may be nil
-		PanicOnError:    s.PanicOnError,
-		NoVerifyUpload:  s.NoVerifyUpload,
-		FsyncWarning:    &s.fsyncWarning,
-		GroupAccessible: s.GroupAccessibleRepos,
+		AppendOnly:     s.AppendOnly,
+		Debug:          s.Debug,
+		QuotaManager:   s.quotaManager, // may be nil
+		PanicOnError:   s.PanicOnError,
+		NoVerifyUpload: s.NoVerifyUpload,
 	}
 	if s.Prometheus {
 		opt.BlobMetricFunc = makeBlobMetricFunc(username, folderPath)
 	}
-	repoHandler, err := repo.New(fsPath, opt)
-	if err != nil {
-		log.Printf("repo.New error: %v", err)
-		httpDefaultError(w, http.StatusInternalServerError)
-		return
-	}
+	repoHandler := repo.New(s.storage, strings.Join(folderPath, "/"), opt)
 	r.URL.Path = remainder // strip folderPath for next handler
 	repoHandler.ServeHTTP(w, r)
 }
@@ -132,26 +122,6 @@ func isValidType(name string) bool {
 		return true
 	}
 	return slices.Contains(repo.FileTypes, name)
-}
-
-// join takes a number of path names, sanitizes them, and returns them joined
-// with base for the current operating system to use (dirs separated by
-// filepath.Separator). The returned path is always either equal to base or a
-// subdir of base.
-func join(base string, names ...string) (string, error) {
-	clean := make([]string, 0, len(names)+1)
-	clean = append(clean, base)
-
-	// taken from net/http.Dir
-	for _, name := range names {
-		if !valid(name) {
-			return "", errors.New("invalid character in path")
-		}
-
-		clean = append(clean, filepath.FromSlash(path.Clean("/"+name)))
-	}
-
-	return filepath.Join(clean...), nil
 }
 
 // splitURLPath splits the URL path into a folderPath of the subrepo, and

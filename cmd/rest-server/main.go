@@ -17,6 +17,7 @@ import (
 	"syscall"
 
 	restserver "github.com/restic/rest-server"
+	"github.com/restic/rest-server/storage"
 	"github.com/spf13/cobra"
 )
 
@@ -46,9 +47,11 @@ func newRestServerApp() *restServerApp {
 			Version: fmt.Sprintf("rest-server %s compiled with %v on %v/%v\n", version, runtime.Version(), runtime.GOOS, runtime.GOARCH),
 		},
 		Server: restserver.Server{
-			Path:      filepath.Join(os.TempDir(), "restic"),
-			Listen:    ":8000",
-			TLSMinVer: "1.2",
+			Path:           filepath.Join(os.TempDir(), "restic"),
+			Listen:         ":8000",
+			TLSMinVer:      "1.2",
+			S3Endpoint:     storage.DefaultS3Endpoint,
+			S3BucketLookup: "auto",
 		},
 	}
 	rv.CmdRoot.RunE = rv.runRoot
@@ -59,7 +62,7 @@ func newRestServerApp() *restServerApp {
 	flags.StringVar(&rv.Server.Listen, "listen", rv.Server.Listen, "listen address")
 	flags.StringVar(&rv.Server.Log, "log", rv.Server.Log, "write HTTP requests in the combined log format to the specified `filename` (use \"-\" for logging to stdout)")
 	flags.Int64Var(&rv.Server.MaxRepoSize, "max-size", rv.Server.MaxRepoSize, "the maximum size of the repository in bytes")
-	flags.StringVar(&rv.Server.Path, "path", rv.Server.Path, "data directory")
+	flags.StringVar(&rv.Server.Path, "path", rv.Server.Path, "data directory (with --s3-bucket: only the default location of .htpasswd and TLS keys)")
 	flags.BoolVar(&rv.Server.TLS, "tls", rv.Server.TLS, "turn on TLS support")
 	flags.StringVar(&rv.Server.TLSCert, "tls-cert", rv.Server.TLSCert, "TLS certificate path")
 	flags.StringVar(&rv.Server.TLSKey, "tls-key", rv.Server.TLSKey, "TLS key path")
@@ -75,6 +78,11 @@ func newRestServerApp() *restServerApp {
 	flags.BoolVar(&rv.Server.PrometheusNoAuth, "prometheus-no-auth", rv.Server.PrometheusNoAuth, "disable auth for Prometheus /metrics endpoint")
 	flags.BoolVar(&rv.Server.GroupAccessibleRepos, "group-accessible-repos", rv.Server.GroupAccessibleRepos, "let filesystem group be able to access repo files")
 	flags.BoolVar(&rv.Server.ProxyHeaders, "proxy-headers", rv.Server.ProxyHeaders, "trust proxy headers such as X-Forwarded-For (use when running behind a reverse proxy)")
+	flags.StringVar(&rv.Server.S3Bucket, "s3-bucket", rv.Server.S3Bucket, "store repositories in this S3 bucket instead of the data directory (created if missing)")
+	flags.StringVar(&rv.Server.S3Endpoint, "s3-endpoint", rv.Server.S3Endpoint, "S3 endpoint `URL`, the scheme selects TLS (e.g. http://localhost:9000)")
+	flags.StringVar(&rv.Server.S3Prefix, "s3-prefix", rv.Server.S3Prefix, "key prefix for all repositories in the S3 bucket")
+	flags.StringVar(&rv.Server.S3Region, "s3-region", rv.Server.S3Region, "S3 region (default: detected for existing buckets, us-east-1 for new buckets)")
+	flags.StringVar(&rv.Server.S3BucketLookup, "s3-bucket-lookup", rv.Server.S3BucketLookup, "S3 bucket lookup style, one of (auto|dns|path)")
 
 	return rv
 }
@@ -111,8 +119,6 @@ func (app *restServerApp) ListenerAddress() net.Addr {
 
 func (app *restServerApp) runRoot(_ *cobra.Command, _ []string) error {
 	log.SetFlags(0)
-
-	log.Printf("Data directory: %s", app.Server.Path)
 
 	if app.CPUProfile != "" {
 		f, err := os.Create(app.CPUProfile)

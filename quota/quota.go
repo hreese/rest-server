@@ -1,66 +1,54 @@
 package quota
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strconv"
 	"sync/atomic"
 )
 
-// New creates a new quota Manager for given path.
-// It will tally the current disk usage before returning.
-func New(path string, maxSize int64) (*Manager, error) {
-	m := &Manager{
-		path:        path,
-		maxRepoSize: maxSize,
-	}
-	if err := m.updateSize(); err != nil {
-		return nil, err
-	}
-	return m, nil
+// ErrSizeExceeded is returned (wrapped) by readers from WrapReader when the
+// upload would exceed the maximum size.
+var ErrSizeExceeded = errors.New("maximum size exceeded")
+
+// New creates a new quota Manager that limits the total size of all
+// repositories to maxSize bytes, of which used bytes are currently used.
+func New(maxSize, used int64) *Manager {
+	m := &Manager{maxRepoSize: maxSize}
+	m.repoSize.Store(used)
+	return m
 }
 
-// Manager manages the repo quota for given filesystem root path, including subrepos
+// Manager manages the quota for all repositories of a storage.
+// It is safe for concurrent use.
 type Manager struct {
-	path        string
 	maxRepoSize int64
 	repoSize    atomic.Int64
 }
 
-// WrapWriter limits the number of bytes written
-// to the space that is currently available as given by
-// the server's MaxRepoSize. This type is safe for use
-// by multiple goroutines sharing the same *Server.
-type maxSizeWriter struct {
-	io.Writer
+// maxSizeReader limits the number of bytes read to the space that is
+// currently available, and counts the bytes it returns as used.
+type maxSizeReader struct {
+	io.Reader
 	m *Manager
 }
 
-func (w maxSizeWriter) Write(p []byte) (n int, err error) {
-	if int64(len(p)) > w.m.SpaceRemaining() {
-		return 0, fmt.Errorf("repository has reached maximum size (%d bytes)", w.m.maxRepoSize)
+func (r maxSizeReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	if int64(n) > r.m.SpaceRemaining() {
+		return 0, fmt.Errorf("%w: repository has reached maximum size (%d bytes)", ErrSizeExceeded, r.m.maxRepoSize)
 	}
-	n, err = w.Writer.Write(p)
-	w.m.IncUsage(int64(n))
+	r.m.IncUsage(int64(n))
 	return n, err
 }
 
-func (m *Manager) updateSize() error {
-	// if we haven't yet computed the size of the repo, do so now
-	initialSize, err := tallySize(m.path)
-	if err != nil {
-		return err
-	}
-	m.repoSize.Store(initialSize)
-	return nil
-}
-
-// WrapWriter wraps w in a writer that enforces s.MaxRepoSize.
-// If there is an error, a status code and the error are returned.
-func (m *Manager) WrapWriter(req *http.Request, w io.Writer) (io.Writer, int, error) {
+// WrapReader wraps rd in a reader that enforces the maximum size and counts
+// the bytes it returns as used. If the request declares a Content-Length
+// that does not fit, it returns an error and the HTTP status code to reply
+// with.
+func (m *Manager) WrapReader(req *http.Request, rd io.Reader) (io.Reader, int, error) {
 	currentSize := m.repoSize.Load()
 
 	// if content-length is set and is trustworthy, we can save some time
@@ -79,14 +67,13 @@ func (m *Manager) WrapWriter(req *http.Request, w io.Writer) (io.Writer, int, er
 		}
 	}
 
-	// since we can't always trust content-length, we will wrap the writer
-	// in a custom writer that enforces the size limit during writes
-	return maxSizeWriter{Writer: w, m: m}, 0, nil
+	// since we can't always trust content-length, we will wrap the reader
+	// in a custom reader that enforces the size limit while reading
+	return maxSizeReader{Reader: rd, m: m}, 0, nil
 }
 
-// SpaceRemaining returns how much space is available in the repo
-// according to s.MaxRepoSize. s.repoSize must already be set.
-// If there is no limit, -1 is returned.
+// SpaceRemaining returns how much space is available according to the
+// maximum size. If there is no limit, -1 is returned.
 func (m *Manager) SpaceRemaining() int64 {
 	if m.maxRepoSize == 0 {
 		return -1
@@ -96,29 +83,12 @@ func (m *Manager) SpaceRemaining() int64 {
 	return maxSize - currentSize
 }
 
-// SpaceUsed returns how much space is used in the repo.
+// SpaceUsed returns how much space is used.
 func (m *Manager) SpaceUsed() int64 {
 	return m.repoSize.Load()
 }
 
-// IncUsage increments the current repo size (which
-// must already be initialized).
+// IncUsage increments the current size.
 func (m *Manager) IncUsage(by int64) {
 	m.repoSize.Add(by)
-}
-
-// tallySize counts the size of the contents of path.
-func tallySize(path string) (int64, error) {
-	if path == "" {
-		path = "."
-	}
-	var size int64
-	err := filepath.Walk(path, func(_ string, info os.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
-		size += info.Size()
-		return nil
-	})
-	return size, err
 }

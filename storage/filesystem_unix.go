@@ -1,6 +1,6 @@
 //go:build !windows
 
-package repo
+package storage
 
 import (
 	"errors"

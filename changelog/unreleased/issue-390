@@ -1,0 +1,17 @@
+Enhancement: Store repositories in S3-compatible object storage
+
+Rest-server can now store all repositories in a bucket of Amazon S3 or an
+S3-compatible object store instead of a local directory. Use `--s3-bucket` to
+enable it, together with `--s3-endpoint`, `--s3-prefix`, `--s3-region` and
+`--s3-bucket-lookup` as needed. Credentials are read from the standard AWS
+environment variables, the AWS credentials file or an IAM role. Missing
+buckets are created on startup.
+
+Objects use the same layout as restic's own S3 backend, so repositories can
+also be accessed directly by restic. Authentication, private repositories,
+append-only mode, `--max-size` and Prometheus metrics work as before.
+
+Uploads that would exceed `--max-size` while being received are now rejected
+with HTTP status 507 instead of 500, for local directories as well.
+
+https://github.com/restic/rest-server/issues/390
